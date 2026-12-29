@@ -1,3 +1,25 @@
+- version: 2.0.5
+  release: 2026-12-29
+  changes:
+    - >
+      <strong>A more compact, resizable main window.</strong> Monolingual now opens at 460×480
+      instead of 900×450 and can be narrowed down to 360 points wide, with grouped tabs in the
+      window body and the search field in the title bar.
+    - >
+      <strong>Faster, safer removals and architecture thinning.</strong> Universal binaries with no
+      matching architectures are now left untouched on disk instead of being rewritten, executables
+      are no longer memory-mapped across stripping, directory scanning skips non-bundle folders for
+      bundle and code-signature checks, and deletion progress only counts files actually removed.
+    - >
+      <strong>Settings and sorting fixes.</strong> The language list now sorts using locale-aware
+      order, removing architectures checks that at least one root directory is enabled, and the
+      Settings directory table now sorts by path and prevents duplicate entries.
+  sparkle:
+    edSignature: Jn5yWYd3m+dkNOSMHNL0nEdElGIEOCjph37+JxdKK5SJDHNazid3EPbQf8Qt2U99b1rVWaGiNQWV99pMS59CCQ==
+    filesize: 6448013
+    file: zip
+  minimum: '27.0'
+
 - version: 2.0.4
   release: 2026-11-01
   changes:
