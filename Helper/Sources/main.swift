@@ -42,6 +42,10 @@ struct Options: ParsableArguments {
 
 	@Option(name: [.customShort("a"), .long], help: "Remove architecture from universal binary (e.g. \"ppc\").")
 	var thin: [String] = []
+
+	var hasCLIOperationOptions: Bool {
+		dryRun || strip || trash || !exclude.isEmpty || !bundle.isEmpty || !delete.isEmpty || !thin.isEmpty
+	}
 }
 
 let options = Options.parseOrExit()
@@ -54,12 +58,17 @@ if options.version {
 }
 
 if options.include.isEmpty {
+	if options.hasCLIOperationOptions {
+		fputs("Error: --include is required when running with command-line removal options.\n", stderr)
+		exit(EXIT_FAILURE)
+	}
 	helper.run()
 } else {
 	var request = HelperRequest()
 	request.dryRun = options.dryRun
 	request.doStrip = options.strip
 	request.trash = options.trash
+	request.uid = getuid()
 	request.includes = options.include
 	request.excludes = options.exclude
 	request.bundleBlocklist = Set<String>(options.bundle)

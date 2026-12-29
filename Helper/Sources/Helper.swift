@@ -28,7 +28,8 @@ extension URL {
 public final class Helper: @unchecked Sendable {
 	/// The queue messages are handled on. The work itself runs on `workerQueue` instead, so a
 	/// second message — the app cancelling — is still handled while a removal is running.
-	/// Sessions inherit this queue, which is what keeps everything below it serialized.
+	/// Sessions and the idle timer live on this queue so request handling and timeouts stay
+	/// serialized.
 	private let messageQueue = DispatchQueue(label: "com.github.IngmarStein.Monolingual.Helper.messages")
 	private let workerQueue = OperationQueue()
 	private var listener: XPCListener?
@@ -39,7 +40,8 @@ public final class Helper: @unchecked Sendable {
 	private var progressSession: XPCSession?
 	/// The bookkeeping of the running request, so that the app can still cancel it.
 	private var currentProgress: Progress?
-	private var timer: Timer?
+	private var isProcessing = false
+	private var idleTimer: DispatchSourceTimer?
 	private let timeoutInterval = TimeInterval(30.0)
 	private var isRootless = true
 	private let logger = Logger()
@@ -87,32 +89,37 @@ public final class Helper: @unchecked Sendable {
 			Darwin.exit(EXIT_FAILURE)
 		}
 
-		startIdleTimer()
+		messageQueue.async { [self] in
+			startIdleTimerOnMessageQueue()
+		}
 		RunLoop.current.run()
 	}
 
 	/// Starts the timeout that exits the daemon when it has nothing to do.
 	///
-	/// The timer belongs on the main run loop, which is the one `run()` keeps running: on the
-	/// message queue — where requests arrive — a timer would be added to a run loop nobody runs.
-	private func startIdleTimer() {
-		DispatchQueue.main.async { [self] in
-			timer?.invalidate()
-			let timer = Timer(timeInterval: timeoutInterval, repeats: false) { [self] _ in
-				logger.info("timeout while waiting for request")
-				exit(code: Int(EXIT_SUCCESS))
-			}
-			RunLoop.main.add(timer, forMode: .common)
-			self.timer = timer
+	/// Scheduled on `messageQueue` so firing the timeout and handling incoming XPC messages
+	/// cannot race with each other.
+	private func startIdleTimerOnMessageQueue() {
+		idleTimer?.cancel()
+		guard !isProcessing else {
+			idleTimer = nil
+			return
 		}
+		let timer = DispatchSource.makeTimerSource(queue: messageQueue)
+		timer.schedule(deadline: .now() + timeoutInterval)
+		timer.setEventHandler { [self] in
+			guard !isProcessing else { return }
+			logger.info("timeout while waiting for request")
+			exit(code: Int(EXIT_SUCCESS))
+		}
+		timer.resume()
+		idleTimer = timer
 	}
 
 	/// Stops the timeout while a request is being served.
-	private func stopIdleTimer() {
-		DispatchQueue.main.async { [self] in
-			timer?.invalidate()
-			timer = nil
-		}
+	private func stopIdleTimerOnMessageQueue() {
+		idleTimer?.cancel()
+		idleTimer = nil
 	}
 
 	/// Stops the running request and exits with `code`.
@@ -130,13 +137,13 @@ public final class Helper: @unchecked Sendable {
 	}
 
 	@discardableResult public func process(request: HelperRequest, report: ((HelperReply) -> Void)?, reply: @escaping (Int) -> Void) -> Progress {
-		stopIdleTimer()
+		messageQueue.async { [self] in
+			stopIdleTimerOnMessageQueue()
+		}
 
 		// check if /usr/bin/strip is present
 		var request = request
 		request.doStrip = request.doStrip && FileManager.default.fileExists(atPath: "/usr/bin/strip")
-
-		let context = HelperContext(request, rootless: isRootless)
 
 		logger.debug("Received request: \(String(describing: request), privacy: .public)")
 
@@ -149,20 +156,30 @@ public final class Helper: @unchecked Sendable {
 		progress.cancellationHandler = {
 			self.logger.info("Stopping MonolingualHelper")
 		}
-		context.progress = progress
-		context.reportToClient = report
 		currentProgress = progress
 
 		struct SendableReply: @unchecked Sendable {
 			let reply: (Int) -> Void
 		}
+		struct SendableReport: @unchecked Sendable {
+			let report: ((HelperReply) -> Void)?
+		}
 		let sendableReply = SendableReply(reply: reply)
+		let sendableReport = SendableReport(report: report)
 
 		// The request is a value: settling `doStrip` before this point means the operation can
 		// capture it as a constant instead of sharing a mutable one.
 		let pending = request
+		let rootless = isRootless
 
 		workerQueue.addOperation {
+			// HelperContext.init adjusts process-wide euid while looking up trash directories,
+			// so constructing it on the serial workerQueue ensures it never runs concurrently
+			// with another operation.
+			let context = HelperContext(pending, rootless: rootless)
+			context.progress = progress
+			context.reportToClient = sendableReport.report
+
 			let roots = pending.includes?.map { URL(fileURLWithPath: $0, isDirectory: true) }
 
 			// recursively delete directories
@@ -191,7 +208,13 @@ public final class Helper: @unchecked Sendable {
 
 			// The daemon goes back to timing itself out, which is also what takes it down when
 			// the app never asks it to exit.
-			self.startIdleTimer()
+			self.messageQueue.async {
+				self.isProcessing = false
+				if self.currentProgress === progress {
+					self.currentProgress = nil
+				}
+				self.startIdleTimerOnMessageQueue()
+			}
 		}
 
 		return progress
@@ -216,6 +239,10 @@ public final class Helper: @unchecked Sendable {
 		// The app sends the endpoint for progress and the result on its own, before the request
 		// those belong to. It does not wait for an answer.
 		if let endpoint = HelperWire.endpoint(in: dictionary) {
+			guard !isProcessing else {
+				logger.error("Ignoring a progress endpoint while another removal is in progress")
+				return nil
+			}
 			openProgressConnection(to: endpoint)
 			return nil
 		}
@@ -229,7 +256,13 @@ public final class Helper: @unchecked Sendable {
 		case .version:
 			return reply(.version(version))
 		case let .process(request):
+			guard !isProcessing else {
+				logger.error("Rejecting a removal request while another removal is already running")
+				return nil
+			}
 			// The removal runs on the worker queue, so answer before starting it.
+			isProcessing = true
+			stopIdleTimerOnMessageQueue()
 			start(request)
 			return reply(.accepted)
 		case let .exit(code):
@@ -364,6 +397,30 @@ public final class Helper: @unchecked Sendable {
 		}
 	}
 
+	/// Reads the first four bytes of a regular file without following a symbolic link and without
+	/// mapping the file into memory.
+	private func readMachOMagic(at url: URL) -> UInt32? {
+		let descriptor = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+		guard descriptor >= 0 else {
+			return nil
+		}
+		defer { close(descriptor) }
+
+		var status = stat()
+		guard fstat(descriptor, &status) == 0, status.st_mode & S_IFMT == S_IFREG else {
+			return nil
+		}
+
+		var magic: UInt32 = 0
+		let bytesRead = withUnsafeMutableBytes(of: &magic) { buffer in
+			read(descriptor, buffer.baseAddress, buffer.count)
+		}
+		guard bytesRead == MemoryLayout<UInt32>.size else {
+			return nil
+		}
+		return magic
+	}
+
 	func thinDirectory(_ url: URL, context: HelperContext, lipo: Lipo) {
 		iterateDirectory(url, context: context, prefetchedProperties: [.isDirectoryKey, .isRegularFileKey, .isExecutableKey, .isApplicationKey, .isSymbolicLinkKey]) { theURL, _ in
 			do {
@@ -375,18 +432,17 @@ public final class Helper: @unchecked Sendable {
 						return
 					}
 
-					let data = try Data(contentsOf: theURL, options: [.alwaysMapped, .uncached])
-					if data.count >= MemoryLayout<UInt32>.size {
-						data.withUnsafeBytes { (pointer: UnsafeRawBufferPointer) in
-							let magic = pointer.load(as: UInt32.self)
-							let isFatMagic = magic == FAT_MAGIC || magic == FAT_CIGAM || magic == FAT_MAGIC_64 || magic == FAT_CIGAM_64
-							if isFatMagic {
-								self.thinFile(url: theURL, context: context, lipo: lipo)
-							}
-							if context.request.doStrip, isFatMagic || magic == MH_MAGIC || magic == MH_CIGAM || magic == MH_MAGIC_64 || magic == MH_CIGAM_64 {
-								self.stripFile(theURL, context: context)
-							}
-						}
+					// Read only the 4-byte magic number and close the descriptor before thinning
+					// or stripping, rather than keeping the file memory-mapped across `ftruncate`.
+					guard let magic = readMachOMagic(at: theURL) else {
+						return
+					}
+					let isFatMagic = magic == FAT_MAGIC || magic == FAT_CIGAM || magic == FAT_MAGIC_64 || magic == FAT_CIGAM_64
+					if isFatMagic {
+						thinFile(url: theURL, context: context, lipo: lipo)
+					}
+					if context.request.doStrip, isFatMagic || magic == MH_MAGIC || magic == MH_CIGAM || magic == MH_MAGIC_64 || magic == MH_CIGAM_64 {
+						stripFile(theURL, context: context)
 					}
 				} else if let isApplication = resourceValues.isApplication, isApplication {
 					// don't thin universal frameworks contained in a single-architecture application
@@ -548,23 +604,13 @@ public final class Helper: @unchecked Sendable {
 		}
 	}
 
-	// check if SIP is enabled, see https://github.com/IngmarStein/Monolingual/issues/74
+	/// Checks whether `/System` is protected (read-only SSV or SIP) without modifying the volume.
+	/// See https://github.com/IngmarStein/Monolingual/issues/74
 	func checkRootless() -> Bool {
-		let protectedDirectory = URL(fileURLWithPath: "/System/Monolingual.sip", isDirectory: true)
-		let fileManager = FileManager.default
-
-		do {
-			try fileManager.createDirectory(at: protectedDirectory, withIntermediateDirectories: false, attributes: nil)
-		} catch {
+		var stats = statfs()
+		if statfs("/System", &stats) == 0, (stats.f_flags & UInt32(MNT_RDONLY)) != 0 {
 			return true
 		}
-
-		do {
-			try fileManager.removeItem(at: protectedDirectory)
-		} catch {
-			logger.error("Failed to remove temporary file '\(protectedDirectory.absoluteString, privacy: .public)': \(error.localizedDescription, privacy: .public)")
-		}
-
-		return false
+		return access("/System", W_OK) != 0
 	}
 }

@@ -22,9 +22,7 @@ jobs:
 
       - name: SwiftLint
         run: |
-          # Not --strict: HelperContext.swift carries a TODO that is a real
-          # caveat about reporting progress, not a lint nit to silence.
-          docker run --rm -v "$PWD:/code" ghcr.io/realm/swiftlint:latest lint --quiet
+          docker run --rm -v "$PWD:/code" ghcr.io/realm/swiftlint:latest lint --strict --quiet
 
   build-and-test:
     # Needs Xcode 27.2+: 27 for the Swift 6 toolchain and the macOS 27 SDK,

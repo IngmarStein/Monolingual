@@ -51,7 +51,13 @@ struct PreferencesView: View {
 
 						oPanel.begin { result in
 							if result == .OK {
-								roots.append(contentsOf: oPanel.urls.map { Root(path: $0.path, languages: true, architectures: true) })
+								var seen = Set(roots.map(\.path))
+								let added = oPanel.urls.compactMap { url -> Root? in
+									guard seen.insert(url.path).inserted else { return nil }
+									return Root(path: url.path, languages: true, architectures: true)
+								}
+								roots.append(contentsOf: added)
+								roots.sort(using: sortOrder)
 							}
 						}
 					}
@@ -63,6 +69,7 @@ struct PreferencesView: View {
 					Spacer()
 					Button("Standard") {
 						roots = Root.defaultRoots
+						roots.sort(using: sortOrder)
 					}
 				}
 			}
@@ -77,9 +84,13 @@ struct PreferencesView: View {
 			} else {
 				roots = Root.defaultRoots
 			}
+			roots.sort(using: sortOrder)
 			Task { @MainActor in
 				SettingsWindowAdjuster.adjust()
 			}
+		}
+		.onChange(of: sortOrder) { _, newOrder in
+			roots.sort(using: newOrder)
 		}
 		.onChange(of: roots) { _, newRoots in
 			let dicts = newRoots.map { root in
@@ -101,12 +112,14 @@ struct PreferencesView: View {
 /// make the window resizable and drop the app name from its title, keeping whatever
 /// localization the system used.
 enum SettingsWindowAdjuster {
+	private static let settingsWindowIdentifier = "com_apple_SwiftUI_Settings_window"
+
 	@MainActor
 	static func adjust() {
 		let name = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String
 			?? Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String
 			?? ""
-		for window in NSApp.windows {
+		for window in NSApp.windows where window.identifier?.rawValue == settingsWindowIdentifier {
 			if !window.styleMask.contains(.resizable) {
 				window.styleMask.insert(.resizable)
 			}

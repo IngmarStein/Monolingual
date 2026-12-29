@@ -15,6 +15,11 @@ final class HelperContext: NSObject, FileManagerDelegate, @unchecked Sendable {
 	var reportToClient: ((HelperReply) -> Void)?
 	var progress: Progress?
 	private var fileBlocklist = Set<URL>()
+	private var excludedPaths: [String] = []
+	private var excludedPrefixes: [String] = []
+	private var appNameCache: [URL: String] = [:]
+	/// Candidates collected during a `removeItem` call, reported once deletion is confirmed.
+	private var pendingRemovals: [(url: URL, size: Int)] = []
 	let fileManager = FileManager()
 	let isRootless: Bool
 	let logger = Logger()
@@ -24,6 +29,10 @@ final class HelperContext: NSObject, FileManagerDelegate, @unchecked Sendable {
 		isRootless = rootless
 
 		super.init()
+
+		for exclude in request.excludes ?? [] {
+			recordExcludedPath(exclude)
+		}
 
 		// exclude the user's trash directory
 		setEffectiveUser(request.uid)
@@ -40,6 +49,12 @@ final class HelperContext: NSObject, FileManagerDelegate, @unchecked Sendable {
 		fileManager.delegate = self
 	}
 
+	private func recordExcludedPath(_ path: String) {
+		let trimmed = path.count > 1 && path.hasSuffix("/") ? String(path.dropLast()) : path
+		excludedPaths.append(trimmed)
+		excludedPrefixes.append(trimmed == "/" ? "/" : trimmed + "/")
+	}
+
 	/// Switches the process to `uid`, which is what a file has to be owned by to be moved to that
 	/// user's trash.
 	///
@@ -53,29 +68,47 @@ final class HelperContext: NSObject, FileManagerDelegate, @unchecked Sendable {
 	}
 
 	func isExcluded(_ url: URL) -> Bool {
-		guard let excludes = request.excludes else {
+		guard !excludedPaths.isEmpty else {
 			return false
 		}
 
 		let path = url.path
-		return excludes.contains { exclude in
-			// Excluding a directory excludes what is below it, and nothing else: comparing
-			// plain prefixes would let "/bin" exclude "/binary" as well.
-			path == exclude || path.hasPrefix(exclude.hasSuffix("/") ? exclude : exclude + "/")
+		// Excluding a directory excludes what is below it, and nothing else: comparing
+		// plain prefixes would let "/bin" exclude "/binary" as well.
+		for index in excludedPaths.indices {
+			if path == excludedPaths[index] || path.hasPrefix(excludedPrefixes[index]) {
+				return true
+			}
 		}
+		return false
 	}
 
 	func excludeDirectory(_ url: URL) {
+		let path = url.path
 		if request.excludes != nil {
-			request.excludes?.append(url.path)
+			request.excludes?.append(path)
 		} else {
-			request.excludes = [url.path]
+			request.excludes = [path]
 		}
+		recordExcludedPath(path)
 	}
 
 	func isDirectoryBlocklisted(_ path: URL) -> Bool {
-		if let bundle = Bundle(url: path), let bundleIdentifier = bundle.bundleIdentifier, let bundleBlocklist = request.bundleBlocklist {
-			return bundleBlocklist.contains(bundleIdentifier)
+		guard let bundleBlocklist = request.bundleBlocklist, !bundleBlocklist.isEmpty else {
+			return false
+		}
+
+		// Read CFBundleIdentifier directly from Info.plist instead of instantiating `Bundle(url:)`
+		// on every directory in the walk: Foundation caches every `Bundle` for the lifetime of the
+		// process, and most directories are not bundles.
+		let dirPath = path.path
+		for relativePlist in ["Contents/Info.plist", "Info.plist"] {
+			let plistPath = dirPath + "/" + relativePlist
+			if access(plistPath, R_OK) == 0,
+			   let plist = NSDictionary(contentsOfFile: plistPath),
+			   let bundleIdentifier = plist["CFBundleIdentifier"] as? String {
+				return bundleBlocklist.contains(bundleIdentifier)
+			}
 		}
 		return false
 	}
@@ -94,6 +127,13 @@ final class HelperContext: NSObject, FileManagerDelegate, @unchecked Sendable {
 	}
 
 	func addCodeResourcesToBlocklist(_ url: URL) {
+		// Only inspect directories that actually carry a code signature directory, instead of
+		// calling into Security.framework for every plain folder in the filesystem walk.
+		let dirPath = url.path
+		guard access(dirPath + "/Contents/_CodeSignature", F_OK) == 0 || access(dirPath + "/_CodeSignature", F_OK) == 0 else {
+			return
+		}
+
 		var codeRef: SecStaticCode?
 		// This call might print "MacOS error: -67028" to the console (harmless, but annoying)
 		// See rdar://33203786
@@ -131,23 +171,25 @@ final class HelperContext: NSObject, FileManagerDelegate, @unchecked Sendable {
 		let pathComponents = url.pathComponents
 		for (i, pathComponent) in pathComponents.enumerated() where (pathComponent as NSString).pathExtension == "app" {
 			if let bundleURL = NSURL.fileURL(withPathComponents: Array(pathComponents[0 ... i])) {
+				if let cached = appNameCache[bundleURL] {
+					return cached
+				}
+				var displayName: String?
 				if let bundle = Bundle(url: bundleURL) {
-					var displayName: String?
 					if let localization = Bundle.preferredLocalizations(from: bundle.localizations, forPreferences: Locale.preferredLanguages).first,
 					   let infoPlistStringsURL = bundle.url(forResource: "InfoPlist", withExtension: "strings", subdirectory: nil, localization: localization),
 					   let strings = NSDictionary(contentsOf: infoPlistStringsURL) as? [String: String] {
 						displayName = strings["CFBundleDisplayName"]
 					}
 					if displayName == nil {
-						// seems not to be localized?!?
 						displayName = bundle.localizedInfoDictionary?["CFBundleDisplayName"] as? String
 					}
-					if let displayName = displayName {
-						return displayName
-					}
 				}
+				let resolved = displayName ?? String(pathComponent.dropLast(4))
+				appNameCache[bundleURL] = resolved
+				return resolved
 			}
-			return String(pathComponent[..<pathComponent.index(pathComponent.endIndex, offsetBy: -4)])
+			return String(pathComponent.dropLast(4))
 		}
 		return nil
 	}
@@ -227,7 +269,9 @@ final class HelperContext: NSObject, FileManagerDelegate, @unchecked Sendable {
 			var parentStatus = stat()
 			let parentIsRealDirectory = parentDescriptor >= 0 && fstat(parentDescriptor, &parentStatus) == 0
 			if parentIsRealDirectory {
-				setOwner(parentDescriptor, uid: request.uid, path: parent.path)
+				// Keep existing group/other bits while granting owner rwx so other processes do
+				// not lose read/traverse access to the parent directory during the move.
+				setOwner(parentDescriptor, uid: request.uid, mode: (parentStatus.st_mode & 0o7777) | S_IRWXU, path: parent.path)
 			}
 
 			// try to move the file to the user's trash
@@ -270,6 +314,7 @@ final class HelperContext: NSObject, FileManagerDelegate, @unchecked Sendable {
 				logger.error("Error trashing '\(url.path, privacy: .public)': \(error.localizedDescription, privacy: .public)")
 			}
 		} else {
+			pendingRemovals.removeAll(keepingCapacity: true)
 			do {
 				try fileManager.removeItem(at: url)
 			} catch let error1 {
@@ -281,6 +326,17 @@ final class HelperContext: NSObject, FileManagerDelegate, @unchecked Sendable {
 					logger.error("Error removing '\(url.path, privacy: .public)': \(nsError, privacy: .public)")
 				}
 			}
+
+			// Report progress only for items that were actually removed from disk, since
+			// `shouldRemoveItemAt` runs before `unlink` and a removal can still fail.
+			let candidates = pendingRemovals
+			pendingRemovals.removeAll(keepingCapacity: true)
+			for candidate in candidates {
+				var status = stat()
+				if lstat(candidate.url.path, &status) != 0 {
+					reportProgress(url: candidate.url, size: candidate.size)
+				}
+			}
 		}
 	}
 
@@ -289,15 +345,44 @@ final class HelperContext: NSObject, FileManagerDelegate, @unchecked Sendable {
 	/// this is not one worth risking the daemon's stack on.
 	private static let maximumDepth = 64
 
-	/// Hands `descriptor` to `uid` and makes it writable by them, which is what a directory needs
-	/// to be for what it holds to be moved out of it into the user's trash.
-	private func setOwner(_ descriptor: Int32, uid: uid_t, path: String) {
-		if fchown(descriptor, uid, uid_t.max) != 0 {
+	/// Hands `descriptor` to `uid` with `mode`, which is what a directory needs to be for what it
+	/// holds to be moved out of it into the user's trash.
+	private func setOwner(_ descriptor: Int32, uid: uid_t, mode: mode_t = S_IRWXU, path: String) {
+		if fchown(descriptor, uid, gid_t(bitPattern: -1)) != 0 {
 			logger.error("Could not change the owner of '\(path, privacy: .public)': \(String(cString: strerror(errno)), privacy: .public)")
 		}
-		if fchmod(descriptor, S_IRWXU) != 0 {
+		if fchmod(descriptor, mode) != 0 {
 			logger.error("Could not change the permissions of '\(path, privacy: .public)': \(String(cString: strerror(errno)), privacy: .public)")
 		}
+	}
+
+	/// Lists entry names directly from an already-opened directory descriptor using `fdopendir`,
+	/// avoiding any second path lookup that could race with a directory swap.
+	private func directoryEntries(of descriptor: Int32, path: String) -> [String]? {
+		let duplicated = dup(descriptor)
+		guard duplicated >= 0 else {
+			logger.error("Could not duplicate descriptor for '\(path, privacy: .public)': \(String(cString: strerror(errno)), privacy: .public)")
+			return nil
+		}
+		guard let stream = fdopendir(duplicated) else {
+			close(duplicated)
+			logger.error("Could not open directory stream for '\(path, privacy: .public)': \(String(cString: strerror(errno)), privacy: .public)")
+			return nil
+		}
+		defer { closedir(stream) }
+
+		var names: [String] = []
+		while let entry = readdir(stream) {
+			let name = withUnsafePointer(to: entry.pointee.d_name) { pointer in
+				pointer.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) { cString in
+					String(cString: cString)
+				}
+			}
+			if name != ".", name != ".." {
+				names.append(name)
+			}
+		}
+		return names
 	}
 
 	/// Changes the owner of `directory` and of everything below it to `uid`, never following a
@@ -322,20 +407,10 @@ final class HelperContext: NSObject, FileManagerDelegate, @unchecked Sendable {
 	}
 
 	/// Takes ownership of `descriptor` and of what is below it. The caller owns `descriptor`.
-	///
-	/// The names come from `FileManager` rather than from `readdir`, and are only ever used
-	/// relative to the descriptor: a name that no longer names an entry there fails the call, and
-	/// one that does names an entry of the directory that was opened — not of whatever the path
-	/// names by now. That is what keeps this out of the `unsafe` pointer handling `readdir` needs
-	/// without giving up the descriptor.
 	private func reown(directoryDescriptor descriptor: Int32, uid: uid_t, path: String, depth: Int) {
 		setOwner(descriptor, uid: uid, path: path)
 
-		let names: [String]
-		do {
-			names = try fileManager.contentsOfDirectory(atPath: path)
-		} catch {
-			logger.error("Could not read '\(path, privacy: .public)': \(error.localizedDescription, privacy: .public)")
+		guard let names = directoryEntries(of: descriptor, path: path) else {
 			return
 		}
 
@@ -365,7 +440,7 @@ final class HelperContext: NSObject, FileManagerDelegate, @unchecked Sendable {
 			default:
 				// Not opened: a device node is not something to open just to change its owner, and
 				// `fchownat` does not follow the last component.
-				if fchownat(descriptor, name, uid, uid_t.max, AT_SYMLINK_NOFOLLOW) != 0 {
+				if fchownat(descriptor, name, uid, gid_t(bitPattern: -1), AT_SYMLINK_NOFOLLOW) != 0 {
 					logger.error("Could not change the owner of '\(path, privacy: .public)/\(name, privacy: .public)': \(String(cString: strerror(errno)), privacy: .public)")
 				}
 			}
@@ -377,11 +452,10 @@ final class HelperContext: NSObject, FileManagerDelegate, @unchecked Sendable {
 			return false
 		}
 
-		// TODO: it is wrong to report process here, deletion might fail
 		do {
 			let resourceValues = try url.resourceValues(forKeys: [.totalFileAllocatedSizeKey, .fileAllocatedSizeKey])
 			if let size = resourceValues.totalFileAllocatedSize ?? resourceValues.fileAllocatedSize {
-				reportProgress(url: url, size: size)
+				pendingRemovals.append((url: url, size: size))
 			}
 		} catch {}
 		return true

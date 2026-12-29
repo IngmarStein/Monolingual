@@ -103,6 +103,8 @@
       "name": "Helper Tests",
       "children": [
         { "path": "Helper_Tests.swift", "target-membership": [ "Helper Tests/compile-sources" ] },
+        { "path": "HelperContextTests.swift", "target-membership": [ "Helper Tests/compile-sources" ] },
+        { "path": "LipoTests.swift", "target-membership": [ "Helper Tests/compile-sources" ] },
         { "path": "SymlinkOwnershipTests.swift", "target-membership": [ "Helper Tests/compile-sources" ] },
         { "path": "StripTests.swift", "target-membership": [ "Helper Tests/compile-sources" ] },
         {
@@ -113,10 +115,10 @@
               "kind": "group",
               "name": "Test Data",
               "children": [
-                { "path": "<PROJECT>/util/hello1", "target-membership": [ "Helper Tests/resources" ] },
-                { "path": "<PROJECT>/util/hello2", "target-membership": [ "Helper Tests/resources" ] },
-                { "path": "<PROJECT>/util/hello3", "target-membership": [ "Helper Tests/resources" ] },
-                { "path": "<PROJECT>/util/hello4", "target-membership": [ "Helper Tests/resources" ] },
+                { "path": "Resources/hello1", "target-membership": [ "Helper Tests/resources" ] },
+                { "path": "Resources/hello2", "target-membership": [ "Helper Tests/resources" ] },
+                { "path": "Resources/hello3", "target-membership": [ "Helper Tests/resources" ] },
+                { "path": "Resources/hello4", "target-membership": [ "Helper Tests/resources" ] },
               ],
             },
             { "path": "Info.plist" },

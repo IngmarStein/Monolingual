@@ -19,14 +19,18 @@ private let maxSectionAlign = 15 // 2**15 or 0x8000
  * The structure describing an architecture flag with the string of the flag
  * name, and the cputype and cpusubtype.
  */
-private struct ArchFlag: Equatable, Hashable {
+private struct ArchFlag: Equatable, Hashable, Sendable {
 	var name: String
 	var cputype: cpu_type_t
 	var cpusubtype: cpu_subtype_t
 
+	static func == (lhs: ArchFlag, rhs: ArchFlag) -> Bool {
+		lhs.cputype == rhs.cputype && cpuSubtypeWithMask(lhs.cpusubtype) == cpuSubtypeWithMask(rhs.cpusubtype)
+	}
+
 	func hash(into hasher: inout Hasher) {
 		hasher.combine(cputype)
-		hasher.combine(cpusubtype)
+		hasher.combine(cpuSubtypeWithMask(cpusubtype))
 	}
 }
 
@@ -38,10 +42,6 @@ private struct ArchKey: Hashable {
 		self.cputype = cputype
 		self.cpusubtype = cpuSubtypeWithMask(cpusubtype)
 	}
-}
-
-private func == (lhs: ArchFlag, rhs: ArchFlag) -> Bool {
-	lhs.cputype == rhs.cputype && cpuSubtypeWithMask(lhs.cpusubtype) == cpuSubtypeWithMask(rhs.cpusubtype)
 }
 
 public func == (lhs: fat_arch, rhs: fat_arch) -> Bool {
@@ -83,7 +83,6 @@ private let archFlags: [ArchFlag] = [
 	ArchFlag(name: "sparc", cputype: CPU_TYPE_SPARC, cpusubtype: CPU_SUBTYPE_SPARC_ALL),
 	ArchFlag(name: "m88k", cputype: CPU_TYPE_MC88000, cpusubtype: CPU_SUBTYPE_MC88000_ALL),
 	ArchFlag(name: "i860", cputype: CPU_TYPE_I860, cpusubtype: CPU_SUBTYPE_I860_ALL),
-	//	ArchFlag(name: "veo",        cputype: CPU_TYPE_VEO,       cpusubtype: CPU_SUBTYPE_VEO_ALL),
 	ArchFlag(name: "arm", cputype: CPU_TYPE_ARM, cpusubtype: CPU_SUBTYPE_ARM_ALL),
 	// specific architecture implementations
 	ArchFlag(name: "ppc601", cputype: CPU_TYPE_POWERPC, cpusubtype: CPU_SUBTYPE_POWERPC_601),
@@ -99,10 +98,6 @@ private let archFlags: [ArchFlag] = [
 	ArchFlag(name: "m68030", cputype: CPU_TYPE_MC680x0, cpusubtype: CPU_SUBTYPE_MC68030_ONLY),
 	ArchFlag(name: "m68040", cputype: CPU_TYPE_MC680x0, cpusubtype: CPU_SUBTYPE_MC68040),
 	ArchFlag(name: "hppa7100LC", cputype: CPU_TYPE_HPPA, cpusubtype: CPU_SUBTYPE_HPPA_7100LC),
-	//	ArchFlag(name: "veo1",       cputype: CPU_TYPE_VEO,       cpusubtype: CPU_SUBTYPE_VEO_1),
-	//	ArchFlag(name: "veo2",       cputype: CPU_TYPE_VEO,       cpusubtype: CPU_SUBTYPE_VEO_2),
-	//	ArchFlag(name: "veo3",       cputype: CPU_TYPE_VEO,       cpusubtype: CPU_SUBTYPE_VEO_3),
-	//	ArchFlag(name: "veo4",       cputype: CPU_TYPE_VEO,       cpusubtype: CPU_SUBTYPE_VEO_4),
 	ArchFlag(name: "armv4t", cputype: CPU_TYPE_ARM, cpusubtype: CPU_SUBTYPE_ARM_V4T),
 	ArchFlag(name: "armv5", cputype: CPU_TYPE_ARM, cpusubtype: CPU_SUBTYPE_ARM_V5TEJ),
 	ArchFlag(name: "xscale", cputype: CPU_TYPE_ARM, cpusubtype: CPU_SUBTYPE_ARM_XSCALE),
@@ -119,10 +114,7 @@ private let archFlags: [ArchFlag] = [
 ]
 
 private func getArchFromFlag(_ name: String) -> ArchFlag? {
-	for flag in archFlags where flag.name == name {
-		return flag
-	}
-	return nil
+	archFlags.first { $0.name == name }
 }
 
 /*
@@ -138,7 +130,7 @@ private func cpuSubtypeWithMask(_ subtype: cpu_subtype_t) -> cpu_subtype_t {
 	subtype & cpuSubtypeMask
 }
 
-public class Lipo {
+public final class Lipo: Sendable {
 	// Thin files from the input file to operate on
 	private struct ThinFile {
 		var data: Data
@@ -149,78 +141,71 @@ public class Lipo {
 		var align: UInt32
 	}
 
-	private var fileName: String!
-	private var inputData: Data!
-	private var fatHeader: fat_header!
-	private var thinFiles: [ThinFile]!
-	private var removeArchFlags: [ArchFlag]!
-	private var fat64Flag: Bool
+	private struct FatArchEntry {
+		var cputype: cpu_type_t
+		var cpusubtype: cpu_subtype_t
+		var offset: UInt64
+		var size: UInt64
+		var align: UInt32
+	}
+
+	private struct ParsedFat {
+		var fat64: Bool
+		var originalSize: Int
+		var thinFiles: [ThinFile]
+	}
+
+	private let removeArchFlags: Set<ArchFlag>
 	private let logger = Logger()
 
 	public init?(archs: [String]) {
-		fat64Flag = false
-		removeArchFlags = []
-		removeArchFlags.reserveCapacity(archs.count)
+		var flags = Set<ArchFlag>()
+		flags.reserveCapacity(archs.count)
 
 		for flag in archs {
-			if let arch = getArchFromFlag(flag) {
-				removeArchFlags.append(arch)
-			} else {
+			guard let arch = getArchFromFlag(flag) else {
 				logger.error("unknown architecture specification flag: \(flag, privacy: .public)")
 				return nil
 			}
+			if !flags.insert(arch).inserted {
+				logger.error("-remove \(arch.name, privacy: .public) specified multiple times")
+			}
 		}
 
-		var flagSet = Set<ArchFlag>()
-		for flag in removeArchFlags {
-			if flagSet.contains(flag) {
-				logger.error("-remove \(flag.name, privacy: .public) specified multiple times")
-			}
-			flagSet.insert(flag)
-		}
+		removeArchFlags = flags
 	}
 
 	public func run(path: String, sizeDiff: inout Int) -> Bool {
-		var success = true
-		var newsize = 0
-
-		// reset context and process the arguments.
-		fileName = path
-		inputData = nil
-		fatHeader = nil
-		thinFiles = nil
-		fat64Flag = false
-
-		// Determine the types of the input files.
-		if !processInputFile() {
-			inputData = nil
+		guard let parsed = processInputFile(at: path) else {
 			return false
 		}
 
-		// remove those thin files
-		thinFiles = thinFiles.filter { thinFile in
-			for flag in self.removeArchFlags {
-				if flag.cputype == thinFile.cputype, cpuSubtypeWithMask(flag.cpusubtype) == cpuSubtypeWithMask(thinFile.cpusubtype) {
-					return false
-				}
+		// Filter out architectures requested for removal.
+		let remaining = parsed.thinFiles.filter { thinFile in
+			!removeArchFlags.contains {
+				$0.cputype == thinFile.cputype && cpuSubtypeWithMask($0.cpusubtype) == cpuSubtypeWithMask(thinFile.cpusubtype)
 			}
+		}
+
+		// Nothing matched the removal list: leave the file untouched on disk rather than
+		// rewriting and replacing it unnecessarily.
+		if remaining.count == parsed.thinFiles.count {
+			sizeDiff = 0
 			return true
 		}
 
-		// write output file
-		if thinFiles.isEmpty {
+		if remaining.isEmpty {
 			logger.error("-remove's specified would result in an empty fat file")
-			success = false
-		} else {
-			success = createFat(newsize: &newsize)
-			if success {
-				sizeDiff = inputData.count - newsize
-			}
+			return false
 		}
 
-		inputData = nil
+		var newsize = 0
+		guard createFat(from: remaining, fat64: parsed.fat64, replacing: path, newsize: &newsize) else {
+			return false
+		}
 
-		return success
+		sizeDiff = parsed.originalSize - newsize
+		return true
 	}
 
 	private func fatHeaderFromFile(_ fatHeader: fat_header) -> fat_header {
@@ -231,24 +216,23 @@ public class Lipo {
 		fat_header(magic: fatHeader.magic.bigEndian, nfat_arch: fatHeader.nfat_arch.bigEndian)
 	}
 
-	private func fatArchFromFile(_ fatArch: fat_arch) -> fat_arch {
-		fat_arch(
+	private func fatArchFromFile(_ fatArch: fat_arch) -> FatArchEntry {
+		FatArchEntry(
 			cputype: cpu_type_t(bigEndian: fatArch.cputype),
 			cpusubtype: cpu_subtype_t(bigEndian: fatArch.cpusubtype),
-			offset: UInt32(bigEndian: fatArch.offset),
-			size: UInt32(bigEndian: fatArch.size),
+			offset: UInt64(UInt32(bigEndian: fatArch.offset)),
+			size: UInt64(UInt32(bigEndian: fatArch.size)),
 			align: UInt32(bigEndian: fatArch.align)
 		)
 	}
 
-	private func fatArch64FromFile(_ fatArch: fat_arch_64) -> fat_arch_64 {
-		fat_arch_64(
+	private func fatArch64FromFile(_ fatArch: fat_arch_64) -> FatArchEntry {
+		FatArchEntry(
 			cputype: cpu_type_t(bigEndian: fatArch.cputype),
 			cpusubtype: cpu_subtype_t(bigEndian: fatArch.cpusubtype),
 			offset: UInt64(bigEndian: fatArch.offset),
 			size: UInt64(bigEndian: fatArch.size),
-			align: UInt32(bigEndian: fatArch.align),
-			reserved: UInt32(bigEndian: fatArch.reserved)
+			align: UInt32(bigEndian: fatArch.align)
 		)
 	}
 
@@ -273,156 +257,155 @@ public class Lipo {
 		)
 	}
 
-	/*
-	 * processInputFile() checks input file and breaks it down into thin files
-	 * for later operations.
-	 */
-	private func processInputFile() -> Bool {
-		do {
-			try FileManager.default.attributesOfItem(atPath: fileName)
-		} catch {
-			logger.error("can't stat input file '\(self.fileName, privacy: .public)': \(error.localizedDescription, privacy: .public)")
-			return false
+	/// Checks the input file and breaks it down into thin slices for later operations.
+	private func processInputFile(at fileName: String) -> ParsedFat? {
+		var status = stat()
+		guard lstat(fileName, &status) == 0 else {
+			logger.error("can't stat input file '\(fileName, privacy: .public)': \(String(cString: strerror(errno)), privacy: .public)")
+			return nil
+		}
+		guard status.st_mode & S_IFMT == S_IFREG else {
+			return nil
 		}
 
-		let data: Data
+		let inputData: Data
 		do {
-			data = try Data(contentsOf: URL(fileURLWithPath: fileName, isDirectory: false), options: [.alwaysMapped, .uncached])
+			inputData = try Data(contentsOf: URL(fileURLWithPath: fileName, isDirectory: false), options: [.alwaysMapped, .uncached])
 		} catch {
-			logger.error("can't map input file '\(self.fileName, privacy: .public)': \(error.localizedDescription, privacy: .public)")
-			return false
+			logger.error("can't map input file '\(fileName, privacy: .public)': \(error.localizedDescription, privacy: .public)")
+			return nil
 		}
-		inputData = data
+
 		let size = inputData.count
-
-		// check if this file is a fat file
-		if size < MemoryLayout<fat_header>.size {
-			// not a fat file
-			return false
+		guard size >= MemoryLayout<fat_header>.size else {
+			return nil
 		}
 
-		return inputData.withUnsafeBytes { (buffer: UnsafeRawBufferPointer) -> Bool in
-			let magic = buffer.load(as: UInt32.self)
+		return inputData.withUnsafeBytes { (buffer: UnsafeRawBufferPointer) -> ParsedFat? in
+			let magic = buffer.loadUnaligned(as: UInt32.self)
+			let fat64: Bool
 			if magic == FAT_MAGIC || magic == FAT_CIGAM {
-				// this file is a 32-bit fat file
-				fatHeader = fatHeaderFromFile(buffer.load(as: fat_header.self))
-				let bigSize = Int(fatHeader.nfat_arch) * MemoryLayout<fat_arch>.size + MemoryLayout<fat_header>.size
-				if bigSize > size {
-					logger.error("truncated or malformed fat file (fat_arch structs would extend past the end of the file) \(self.fileName, privacy: .public)")
-					inputData = nil
-					return false
-				}
-				let fatArchsRawPointer = UnsafeRawBufferPointer(rebasing: buffer.dropFirst(MemoryLayout<fat_header>.size))
-				let fatArchsPointer = fatArchsRawPointer.bindMemory(to: fat_arch.self)
-				let fatArchsCount = Int(fatHeader.nfat_arch)
-				let fatArchs = Array(UnsafeBufferPointer<fat_arch>(start: fatArchsPointer.baseAddress, count: fatArchsCount)).map { self.fatArchFromFile($0) }
-				var fatArchSet = Set<ArchKey>()
-				for fatArch in fatArchs {
-					// Both are read out of the file, so the sum is not formed: it overflows — and
-					// traps — on a crafted fat_arch, and the helper processes files it does not own.
-					// Subtracting instead cannot overflow, given the first comparison.
-					if UInt64(fatArch.offset) > UInt64(size) || UInt64(fatArch.size) > UInt64(size) - UInt64(fatArch.offset) {
-						logger.error("truncated or malformed fat file (offset plus size of cputype (\(fatArch.cputype, privacy: .public) cpusubtype (\(cpuSubtypeWithMask(fatArch.cpusubtype), privacy: .public) extends past the end of the file) \(self.fileName, privacy: .public)")
-						return false
-					}
-					if fatArch.align > UInt32(maxSectionAlign) {
-						logger.error("align (2^\(fatArch.align, privacy: .public) too large of fat file \(self.fileName, privacy: .public) (cputype (\(fatArch.cputype, privacy: .public) cpusubtype (\(cpuSubtypeWithMask(fatArch.cpusubtype), privacy: .public))) (maximum 2^\(maxSectionAlign, privacy: .public)")
-						return false
-					}
-					if (fatArch.offset % (1 << fatArch.align)) != 0 {
-						logger.error("offset \(fatArch.offset, privacy: .public) of fat file \(self.fileName, privacy: .public) (cputype (\(fatArch.cputype, privacy: .public)) cpusubtype (\(cpuSubtypeWithMask(fatArch.cpusubtype), privacy: .public))) not aligned on its alignment (2^\(fatArch.align, privacy: .public)")
-						return false
-					}
-					let key = ArchKey(cputype: fatArch.cputype, cpusubtype: fatArch.cpusubtype)
-					if fatArchSet.contains(key) {
-						logger.error("fat file \(self.fileName, privacy: .public) contains two of the same architecture (cputype (\(fatArch.cputype, privacy: .public)) cpusubtype (\(cpuSubtypeWithMask(fatArch.cpusubtype), privacy: .public)))")
-						return false
-					}
-					fatArchSet.insert(key)
-				}
-
-				if fatArchs.isEmpty {
-					logger.error("fat file contains no architectures \(self.fileName, privacy: .public)")
-					return false
-				} else {
-					// create a thin file struct for each arch in the fat file
-					thinFiles = fatArchs.map { fatArch in
-						// The two fields are read out of the file as 32-bit values, so the sum is
-						// formed in 64 bits: adding them in place overflows — and traps — on a fat
-						// file larger than 4 GiB, which the checks above allow. The upper bound is
-						// the file's size, so the result fits in an Int.
-						let data = self.inputData.subdata(in: Int(fatArch.offset) ..< Int(UInt64(fatArch.offset) + UInt64(fatArch.size)))
-						return ThinFile(data: data, cputype: fatArch.cputype, cpusubtype: fatArch.cpusubtype, offset: UInt64(fatArch.offset), size: UInt64(fatArch.size), align: fatArch.align)
-					}
-				}
-				return true
+				fat64 = false
 			} else if magic == FAT_MAGIC_64 || magic == FAT_CIGAM_64 {
-				// this file is a 64-bit fat file
-				fat64Flag = true
-				fatHeader = fatHeaderFromFile(buffer.load(as: fat_header.self))
-				let bigSize = Int(fatHeader.nfat_arch) * MemoryLayout<fat_arch_64>.size + MemoryLayout<fat_header>.size
-				if bigSize > size {
-					logger.error("truncated or malformed fat file (fat_arch structs would extend past the end of the file) \(self.fileName, privacy: .public)")
-					inputData = nil
-					return false
-				}
-				let fatArchsRawPointer = UnsafeRawBufferPointer(rebasing: buffer.dropFirst(MemoryLayout<fat_header>.size))
-				let fatArchsPointer = fatArchsRawPointer.bindMemory(to: fat_arch_64.self)
-				let fatArchsCount = Int(fatHeader.nfat_arch)
-				let fatArchs = Array(UnsafeBufferPointer<fat_arch_64>(start: fatArchsPointer.baseAddress, count: fatArchsCount)).map { self.fatArch64FromFile($0) }
-				var fatArchSet = Set<ArchKey>()
-				for fatArch in fatArchs {
-					// Both are read out of the file, so the sum is not formed: it overflows — and
-					// traps — on a crafted fat_arch, and the helper processes files it does not own.
-					// Subtracting instead cannot overflow, given the first comparison.
-					if UInt64(fatArch.offset) > UInt64(size) || UInt64(fatArch.size) > UInt64(size) - UInt64(fatArch.offset) {
-						logger.error("truncated or malformed fat file (offset plus size of cputype (\(fatArch.cputype, privacy: .public)) cpusubtype (\(cpuSubtypeWithMask(fatArch.cpusubtype), privacy: .public)) extends past the end of the file) \(self.fileName, privacy: .public)")
-						return false
-					}
-					if fatArch.align > UInt32(maxSectionAlign) {
-						logger.error("align (2^\(fatArch.align, privacy: .public) too large of fat file \(self.fileName, privacy: .public) (cputype (\(fatArch.cputype, privacy: .public)) cpusubtype (\(cpuSubtypeWithMask(fatArch.cpusubtype), privacy: .public))) (maximum 2^\(maxSectionAlign, privacy: .public)")
-						return false
-					}
-					if (fatArch.offset % UInt64(1 << fatArch.align)) != 0 {
-						logger.error("offset \(fatArch.offset, privacy: .public) of fat file \(self.fileName, privacy: .public) (cputype (\(fatArch.cputype, privacy: .public)) cpusubtype (\(cpuSubtypeWithMask(fatArch.cpusubtype), privacy: .public))) not aligned on its alignment (2^\(fatArch.align, privacy: .public)")
-						return false
-					}
-					let key = ArchKey(cputype: fatArch.cputype, cpusubtype: fatArch.cpusubtype)
-					if fatArchSet.contains(key) {
-						logger.error("fat file \(self.fileName, privacy: .public) contains two of the same architecture (cputype (\(fatArch.cputype, privacy: .public)) cpusubtype (\(cpuSubtypeWithMask(fatArch.cpusubtype), privacy: .public)))")
-						return false
-					}
-					fatArchSet.insert(key)
-				}
-
-				if fatArchs.isEmpty {
-					logger.error("fat file contains no architectures \(self.fileName, privacy: .public)")
-					return false
-				} else {
-					// create a thin file struct for each arch in the fat file
-					thinFiles = fatArchs.map { fatArch in
-						let data = self.inputData.subdata(in: Int(fatArch.offset) ..< Int(fatArch.offset + fatArch.size))
-						return ThinFile(data: data, cputype: fatArch.cputype, cpusubtype: fatArch.cpusubtype, offset: fatArch.offset, size: fatArch.size, align: fatArch.align)
-					}
-				}
-				return true
+				fat64 = true
+			} else {
+				return nil
 			}
+
+			let fatHeader = fatHeaderFromFile(buffer.loadUnaligned(as: fat_header.self))
+			let entryCount = Int(fatHeader.nfat_arch)
+			let entryStride = fat64 ? MemoryLayout<fat_arch_64>.size : MemoryLayout<fat_arch>.size
+			let (entriesSize, multOverflow) = entryCount.multipliedReportingOverflow(by: entryStride)
+			let (headerAndEntriesSize, addOverflow) = entriesSize.addingReportingOverflow(MemoryLayout<fat_header>.size)
+			if multOverflow || addOverflow || headerAndEntriesSize > size {
+				logger.error("truncated or malformed fat file (fat_arch structs would extend past the end of the file) \(fileName, privacy: .public)")
+				return nil
+			}
+
+			var fatArchs: [FatArchEntry] = []
+			fatArchs.reserveCapacity(entryCount)
+			for index in 0 ..< entryCount {
+				let byteOffset = MemoryLayout<fat_header>.size + index * entryStride
+				if fat64 {
+					fatArchs.append(fatArch64FromFile(buffer.loadUnaligned(fromByteOffset: byteOffset, as: fat_arch_64.self)))
+				} else {
+					fatArchs.append(fatArchFromFile(buffer.loadUnaligned(fromByteOffset: byteOffset, as: fat_arch.self)))
+				}
+			}
+
+			guard !fatArchs.isEmpty else {
+				logger.error("fat file contains no architectures \(fileName, privacy: .public)")
+				return nil
+			}
+
+			var fatArchSet = Set<ArchKey>()
+			fatArchSet.reserveCapacity(fatArchs.count)
+			for fatArch in fatArchs {
+				// Both are read out of the file, so the sum is not formed: it overflows — and
+				// traps — on a crafted fat_arch, and the helper processes files it does not own.
+				// Subtracting instead cannot overflow, given the first comparison.
+				if fatArch.offset > UInt64(size) || fatArch.size > UInt64(size) - fatArch.offset {
+					logger.error("truncated or malformed fat file (offset plus size of cputype (\(fatArch.cputype, privacy: .public)) cpusubtype (\(cpuSubtypeWithMask(fatArch.cpusubtype), privacy: .public)) extends past the end of the file) \(fileName, privacy: .public)")
+					return nil
+				}
+				if fatArch.align > UInt32(maxSectionAlign) {
+					logger.error("align (2^\(fatArch.align, privacy: .public)) too large of fat file \(fileName, privacy: .public) (cputype (\(fatArch.cputype, privacy: .public)) cpusubtype (\(cpuSubtypeWithMask(fatArch.cpusubtype), privacy: .public))) (maximum 2^\(maxSectionAlign, privacy: .public))")
+					return nil
+				}
+				if (fatArch.offset % UInt64(1 << fatArch.align)) != 0 {
+					logger.error("offset \(fatArch.offset, privacy: .public) of fat file \(fileName, privacy: .public) (cputype (\(fatArch.cputype, privacy: .public)) cpusubtype (\(cpuSubtypeWithMask(fatArch.cpusubtype), privacy: .public))) not aligned on its alignment (2^\(fatArch.align, privacy: .public))")
+					return nil
+				}
+				let key = ArchKey(cputype: fatArch.cputype, cpusubtype: fatArch.cpusubtype)
+				if !fatArchSet.insert(key).inserted {
+					logger.error("fat file \(fileName, privacy: .public) contains two of the same architecture (cputype (\(fatArch.cputype, privacy: .public)) cpusubtype (\(cpuSubtypeWithMask(fatArch.cpusubtype), privacy: .public)))")
+					return nil
+				}
+			}
+
+			let thinFiles = fatArchs.map { fatArch in
+				// The upper bound is checked against `size`, so the sum fits in an `Int`.
+				let data = inputData.subdata(in: Int(fatArch.offset) ..< Int(fatArch.offset + fatArch.size))
+				return ThinFile(
+					data: data,
+					cputype: fatArch.cputype,
+					cpusubtype: fatArch.cpusubtype,
+					offset: fatArch.offset,
+					size: fatArch.size,
+					align: fatArch.align
+				)
+			}
+
+			return ParsedFat(fat64: fat64, originalSize: size, thinFiles: thinFiles)
+		}
+	}
+
+	private func writeValue<T>(_ value: T, to fileHandle: FileHandle, path: String, description: String) -> Bool {
+		var copy = value
+		do {
+			try withUnsafeBytes(of: &copy) { bytes in
+				try fileHandle.write(contentsOf: bytes)
+			}
+			return true
+		} catch {
+			logger.error("can't write \(description, privacy: .public) to output file: \(path, privacy: .public)")
 			return false
 		}
 	}
 
-	/*
-	 * createFat() creates a fat output file from the thin files.
-	 */
-	private func createFat(newsize: inout Int) -> Bool {
+	private func writeFatArch(_ thinFile: ThinFile, fat64: Bool, to fileHandle: FileHandle, path: String) -> Bool {
+		if fat64 {
+			let fatArch = fatArch64ToFile(fat_arch_64(
+				cputype: thinFile.cputype,
+				cpusubtype: thinFile.cpusubtype,
+				offset: thinFile.offset,
+				size: thinFile.size,
+				align: thinFile.align,
+				reserved: 0
+			))
+			return writeValue(fatArch, to: fileHandle, path: path, description: "fat arch")
+		} else {
+			let fatArch = fatArchToFile(fat_arch(
+				cputype: thinFile.cputype,
+				cpusubtype: thinFile.cpusubtype,
+				offset: UInt32(thinFile.offset),
+				size: UInt32(thinFile.size),
+				align: thinFile.align
+			))
+			return writeValue(fatArch, to: fileHandle, path: path, description: "fat arch")
+		}
+	}
+
+	/// Creates a fat (or thin, when one slice remains) output file and replaces `fileName`.
+	private func createFat(from inputThinFiles: [ThinFile], fat64: Bool, replacing fileName: String, newsize: inout Int) -> Bool {
 		// The output is written next to the file it replaces, so that the replace below stays on
 		// one volume. `mkstemp` picks the name and creates the file exclusively, without following
 		// a symbolic link: the helper runs as root over directories a user can write to, where a
 		// predictable name — or a link planted at it — would otherwise redirect the write.
-		var template = Array("\(fileName!).lipo.XXXXXX".utf8CString)
+		var template = Array("\(fileName).lipo.XXXXXX".utf8CString)
 		let fd = mkstemp(&template)
 		if fd == -1 {
-			logger.error("can't create temporary output file next to \(self.fileName, privacy: .public)")
+			logger.error("can't create temporary output file next to \(fileName, privacy: .public)")
 			return false
 		}
 		let temporaryFile = template.withUnsafeBufferPointer { buffer in
@@ -439,39 +422,34 @@ public class Lipo {
 			}
 		}
 
-		// sort the files by alignment to save space in the output file
+		// Sort the slices by alignment to save space in the output file.
+		var thinFiles = inputThinFiles
 		if thinFiles.count > 1 {
-			thinFiles.sort { (thin1: ThinFile, thin2: ThinFile) in
-				thin1.align < thin2.align
-			}
+			thinFiles.sort { $0.align < $1.align }
 		}
 
-		var arm64Arch: Int?
-		var x8664hArch: Int?
-
-		// Create a fat file only if there is more than one thin file on the list.
 		let nthinFiles = thinFiles.count
 		if nthinFiles > 1 {
-			// We will order the ARM64 slice last.
-			arm64Arch = getArm64Arch()
-
-			// We will order the x86_64h slice last too.
-			x8664hArch = getX8664hArch()
-
-			// Fill in the fat header and the fat_arch's offsets.
-			let magic = fat64Flag ? FAT_MAGIC_64 : FAT_MAGIC
-			var fatHeader = fatHeaderToFile(fat_header(magic: magic, nfat_arch: UInt32(nthinFiles)))
-			var offset = UInt64(MemoryLayout<fat_header>.size)
-			if fat64Flag {
-				offset += UInt64(nthinFiles * MemoryLayout<fat_arch_64>.size)
-			} else {
-				offset += UInt64(nthinFiles * MemoryLayout<fat_arch>.size)
+			// Order the ARM64 and x86_64h fat_arch entries last, matching cctools lipo.
+			let arm64Arch = thinFiles.firstIndex { $0.cputype == CPU_TYPE_ARM64 }
+			let x8664hArch = thinFiles.firstIndex {
+				$0.cputype == CPU_TYPE_X86_64 && cpuSubtypeWithMask($0.cpusubtype) == CPU_SUBTYPE_X86_64_H
 			}
-			thinFiles = thinFiles.map { (thinFile: ThinFile) in
-				offset = rnd(v: offset, r: UInt64(1 << thinFile.align))
-				let result = ThinFile(data: thinFile.data, cputype: thinFile.cputype, cpusubtype: thinFile.cpusubtype, offset: UInt64(offset), size: thinFile.size, align: thinFile.align)
-				offset += thinFile.size
-				return result
+
+			let magic = fat64 ? FAT_MAGIC_64 : FAT_MAGIC
+			let fatHeader = fatHeaderToFile(fat_header(magic: magic, nfat_arch: UInt32(nthinFiles)))
+			let entryStride = fat64 ? MemoryLayout<fat_arch_64>.size : MemoryLayout<fat_arch>.size
+			var offset = UInt64(MemoryLayout<fat_header>.size + nthinFiles * entryStride)
+
+			for index in thinFiles.indices {
+				offset = rnd(v: offset, r: UInt64(1 << thinFiles[index].align))
+				thinFiles[index].offset = offset
+				let (nextOffset, overflow) = offset.addingReportingOverflow(thinFiles[index].size)
+				if overflow {
+					logger.error("fat file layout overflow for \(fileName, privacy: .public)")
+					return false
+				}
+				offset = nextOffset
 			}
 
 			// Those offsets go back into 32-bit fields below when the input was a 32-bit fat file.
@@ -479,124 +457,32 @@ public class Lipo {
 			// the layout of a file that is over 4 GiB — of two slices pointing at the same bytes,
 			// say — can land past what the field holds, and the conversion would trap rather than
 			// fail on a file the helper does not own.
-			if !fat64Flag, thinFiles.contains(where: { $0.offset + $0.size > UInt64(UInt32.max) }) {
-				logger.error("fat file is too large for a 32-bit fat header \(self.fileName, privacy: .public)")
+			if !fat64, thinFiles.contains(where: { $0.offset + $0.size > UInt64(UInt32.max) }) {
+				logger.error("fat file is too large for a 32-bit fat header \(fileName, privacy: .public)")
 				return false
 			}
 
-			do {
-				try withUnsafePointer(to: &fatHeader) { pointer in
-					let data = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: pointer), count: MemoryLayout<fat_header>.size, deallocator: .none)
-					try fileHandle.write(contentsOf: data)
-				}
-			} catch {
-				logger.error("can't write fat header to output file: \(temporaryFile, privacy: .public)")
+			guard writeValue(fatHeader, to: fileHandle, path: temporaryFile, description: "fat header") else {
 				return false
 			}
-			let thinFilesEnumerator = thinFiles.enumerated()
-			for (i, thinFile) in thinFilesEnumerator {
-				/*
-				 * If we are ordering the ARM64 slice last of the fat_arch
-				 * structs, so skip it in this loop.
-				 */
-				if i == arm64Arch {
-					continue
-				}
-				/*
-				 * If we are ordering the x86_64h slice last too of the fat_arch
-				 * structs, so skip it in this loop.
-				 */
-				if i == x8664hArch {
-					continue
-				}
 
-				if fat64Flag {
-					var fatArch = fatArch64ToFile(fat_arch_64(cputype: thinFile.cputype, cpusubtype: thinFile.cpusubtype, offset: thinFile.offset, size: thinFile.size, align: thinFile.align, reserved: 0))
-					do {
-						try withUnsafePointer(to: &fatArch) { pointer in
-							let data = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: pointer), count: MemoryLayout<fat_arch_64>.size, deallocator: .none)
-							try fileHandle.write(contentsOf: data)
-						}
-					} catch {
-						logger.error("can't write fat arch to output file: \(temporaryFile, privacy: .public)")
-						return false
-					}
-				} else {
-					var fatArch = fatArchToFile(fat_arch(cputype: thinFile.cputype, cpusubtype: thinFile.cpusubtype, offset: UInt32(thinFile.offset), size: UInt32(thinFile.size), align: thinFile.align))
-					do {
-						try withUnsafePointer(to: &fatArch) { pointer in
-							let data = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: pointer), count: MemoryLayout<fat_arch>.size, deallocator: .none)
-							try fileHandle.write(contentsOf: data)
-						}
-					} catch {
-						logger.error("can't write fat arch to output file: \(temporaryFile, privacy: .public)")
-						return false
-					}
-				}
-			}
-		}
-
-		/*
-		 * We are ordering the ARM64 slice so it gets written last of the
-		 * fat_arch structs, so write it out here as it was skipped above.
-		 */
-		if let arm64Arch = arm64Arch {
-			let thinFile = thinFiles[arm64Arch]
-			if fat64Flag {
-				var fatArch = fatArch64ToFile(fat_arch_64(cputype: thinFile.cputype, cpusubtype: thinFile.cpusubtype, offset: thinFile.offset, size: thinFile.size, align: thinFile.align, reserved: 0))
-				do {
-					try withUnsafePointer(to: &fatArch) { pointer in
-						let data = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: pointer), count: MemoryLayout<fat_arch_64>.size, deallocator: .none)
-						try fileHandle.write(contentsOf: data)
-					}
-				} catch {
-					logger.error("can't write fat arch to output file: \(temporaryFile, privacy: .public)")
+			for (index, thinFile) in thinFiles.enumerated() where index != arm64Arch && index != x8664hArch {
+				guard writeFatArch(thinFile, fat64: fat64, to: fileHandle, path: temporaryFile) else {
 					return false
 				}
-			} else {
-				var fatArch = fatArchToFile(fat_arch(cputype: thinFile.cputype, cpusubtype: thinFile.cpusubtype, offset: UInt32(thinFile.offset), size: UInt32(thinFile.size), align: thinFile.align))
-				do {
-					try withUnsafePointer(to: &fatArch) { pointer in
-						let data = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: pointer), count: MemoryLayout<fat_arch>.size, deallocator: .none)
-						try fileHandle.write(contentsOf: data)
-					}
-				} catch {
-					logger.error("can't write fat arch to output file: \(temporaryFile, privacy: .public)")
+			}
+			if let arm64Arch {
+				guard writeFatArch(thinFiles[arm64Arch], fat64: fat64, to: fileHandle, path: temporaryFile) else {
+					return false
+				}
+			}
+			if let x8664hArch {
+				guard writeFatArch(thinFiles[x8664hArch], fat64: fat64, to: fileHandle, path: temporaryFile) else {
 					return false
 				}
 			}
 		}
 
-		/*
-		 * We are ordering the x86_64h slice so it gets written last too of the
-		 * fat arch structs, so write it out here as it was skipped above.
-		 */
-		if let x8664hArch = x8664hArch {
-			let thinFile = thinFiles[x8664hArch]
-			if fat64Flag {
-				var fatArch = fatArch64ToFile(fat_arch_64(cputype: thinFile.cputype, cpusubtype: thinFile.cpusubtype, offset: thinFile.offset, size: thinFile.size, align: thinFile.align, reserved: 0))
-				do {
-					try withUnsafePointer(to: &fatArch) { pointer in
-						let data = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: pointer), count: MemoryLayout<fat_arch_64>.size, deallocator: .none)
-						try fileHandle.write(contentsOf: data)
-					}
-				} catch {
-					logger.error("can't write fat arch to output file: \(temporaryFile, privacy: .public)")
-					return false
-				}
-			} else {
-				var fatArch = fatArchToFile(fat_arch(cputype: thinFile.cputype, cpusubtype: thinFile.cpusubtype, offset: UInt32(thinFile.offset), size: UInt32(thinFile.size), align: thinFile.align))
-				do {
-					try withUnsafePointer(to: &fatArch) { pointer in
-						let data = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: pointer), count: MemoryLayout<fat_arch>.size, deallocator: .none)
-						try fileHandle.write(contentsOf: data)
-					}
-				} catch {
-					logger.error("can't write fat arch to output file: \(temporaryFile, privacy: .public)")
-					return false
-				}
-			}
-		}
 		for thinFile in thinFiles {
 			if nthinFiles != 1 {
 				do {
@@ -633,36 +519,10 @@ public class Lipo {
 			try FileManager.default.replaceItem(at: inputURL, withItemAt: temporaryURL, backupItemName: nil, options: [], resultingItemURL: nil)
 			didReplace = true
 		} catch {
-			logger.error("can't move temporary file: '\(temporaryFile, privacy: .public)' to file '\(self.fileName, privacy: .public)': \(error.localizedDescription)")
+			logger.error("can't move temporary file: '\(temporaryFile, privacy: .public)' to file '\(fileName, privacy: .public)': \(error.localizedDescription)")
 			return false
 		}
 
 		return true
-	}
-
-	/*
-	 * getArm64Arch() will return a pointer to the fat_arch struct for the
-	 * 64-bit arm slice in the thin_files[i] if it is present.  Else it returns
-	 * NULL.
-	 */
-	private func getArm64Arch() -> Int? {
-		// Look for a 64-bit arm slice.
-		for (i, thinFile) in thinFiles.enumerated() where thinFile.cputype == CPU_TYPE_ARM64 {
-			return i
-		}
-		return nil
-	}
-
-	/*
-	 * getX8664hArch() will return a pointer to the fat_arch struct for the
-	 * x86_64h slice in the thin_files[i] if it is present.  Else it returns
-	 * NULL.
-	 */
-	private func getX8664hArch() -> Int? {
-		// Look for a x86_64h slice.
-		for (i, thinFile) in thinFiles.enumerated() where thinFile.cputype == CPU_TYPE_X86_64 && cpuSubtypeWithMask(thinFile.cpusubtype) == CPU_SUBTYPE_X86_64_H {
-			return i
-		}
-		return nil
 	}
 }

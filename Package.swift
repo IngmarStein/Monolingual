@@ -1,9 +1,9 @@
-// swift-tools-version:6.2
+// swift-tools-version:6.4
 import PackageDescription
 
 let package = Package(
     name: "Monolingual",
-    platforms: [.macOS(.v26)],
+    platforms: [.macOS(.v27)],
     products: [
         .executable(name: "Helper", targets: ["Helper"]),
         .executable(name: "lipo", targets: ["lipo"])
@@ -45,7 +45,7 @@ let package = Package(
         ),
         .testTarget(
             name: "HelperTests",
-            dependencies: ["HelperShared"],
+            dependencies: ["HelperShared", "LipoCore"],
             path: "Helper/Tests",
             exclude: ["Info.plist"],
             resources: [

@@ -32,7 +32,9 @@ struct MainView: View {
 
 	@State private var selectedTab: SelectedTab = .languages
 	@State private var languages: [LanguageSetting] = []
+	@State private var languageIndexByID: [UUID: Int] = [:]
 	@State private var architectures: [ArchitectureSetting] = []
+	@State private var architectureIndexByID: [UUID: Int] = [:]
 	@State private var languageFilter = ""
 	@State private var architectureFilter = ""
 	@FocusState private var isFilterFocused: Bool
@@ -96,76 +98,72 @@ struct MainView: View {
 	}
 
 	func removeArchitectures() {
+		guard checkRoots(for: \.architectures) else {
+			return
+		}
+
+		let archs = architectures.filter(\.enabled).map(\.name)
+		let numArchs = archs.count
+		if numArchs == 0 {
+			// Asking to remove nothing is answered the same way as a removal that turns out to
+			// have nothing to do: say so instead of doing nothing at all.
+			showingUnchangedAlert = true
+			return
+		} else if numArchs == architectures.count {
+			showingAllArchitecturesAlert = true
+			return
+		}
+
 		log.open()
 
 		let version = (Bundle.main.object(forInfoDictionaryKey: kCFBundleVersionKey as String) as? String) ?? "vUNKNOWN"
 		log.message("Monolingual \(version) started\n")
 		log.message("Removing architectures:")
 
-		let archs = architectures.filter(\.enabled).map(\.name)
 		for arch in archs {
 			log.message(" \(arch)", timestamp: false)
 		}
 
 		log.message("\nModified files:\n")
 
-		let numArchs = archs.count
-		if numArchs == 0 {
-			// Asking to remove nothing is answered the same way as a removal that turns out to
-			// have nothing to do: say so instead of doing nothing at all.
-			showingUnchangedAlert = true
-			log.close()
-		} else if numArchs == architectures.count {
-			showingAllArchitecturesAlert = true
-			log.close()
-		} else {
-			// start things off if we have something to remove!
-			let roots = roots
+		let roots = roots
 
-			let includes = roots.filter(\.architectures).map(\.path)
-			let excludes = roots.filter { !$0.architectures }.map(\.path) + sipProtectedLocations
-			let bl = Set<String>(blocklist.filter(\.architectures).map(\.bundle))
+		let includes = roots.filter(\.architectures).map(\.path)
+		let excludes = roots.filter { !$0.architectures }.map(\.path) + sipProtectedLocations
+		let bl = Set<String>(blocklist.filter(\.architectures).map(\.bundle))
 
-			for item in bl {
-				logger.info("Blocking \(item, privacy: .public)")
-			}
-			for include in includes {
-				logger.info("Adding root \(include, privacy: .public)")
-			}
-			for exclude in excludes {
-				logger.info("Excluding root \(exclude, privacy: .public)")
-			}
-
-			var request = HelperRequest()
-			request.doStrip = UserDefaults.standard.bool(forKey: "Strip")
-			request.bundleBlocklist = bl
-			request.includes = includes
-			request.excludes = excludes
-			request.thin = archs
-
-			helperTask.checkAndRunHelper(arguments: request, removal: .architectures)
+		for item in bl {
+			logger.info("Blocking \(item, privacy: .public)")
 		}
+		for include in includes {
+			logger.info("Adding root \(include, privacy: .public)")
+		}
+		for exclude in excludes {
+			logger.info("Excluding root \(exclude, privacy: .public)")
+		}
+
+		var request = HelperRequest()
+		request.doStrip = UserDefaults.standard.bool(forKey: "Strip")
+		request.bundleBlocklist = bl
+		request.includes = includes
+		request.excludes = excludes
+		request.thin = archs
+
+		helperTask.checkAndRunHelper(arguments: request, removal: .architectures)
 	}
 
 	private func checkAndRemove() {
-		if checkRoots() {
+		if checkRoots(for: \.languages) {
 			removeLanguages()
 		}
 	}
 
-	private func checkRoots() -> Bool {
-		var languageEnabled = false
-		let roots = roots
-		for root in roots where root.languages {
-			languageEnabled = true
-			break
-		}
-
-		if !languageEnabled {
+	private func checkRoots(for keyPath: KeyPath<Root, Bool>) -> Bool {
+		let hasEnabledRoot = roots.contains { $0[keyPath: keyPath] }
+		if !hasEnabledRoot {
 			showingUnchangedAlert = true
 		}
-
-		return languageEnabled
+		return hasEnabledRoot
 	}
 
 	private func removeLanguages() {
@@ -278,7 +276,8 @@ struct MainView: View {
 			let displayName = currentLocale.localizedString(forIdentifier: localeIdentifier) ?? Bundle.main.localizedString(forKey: key, value: nil, table: nil)
 			let setting = LanguageSetting(enabled: !userLanguages.contains(localeIdentifier), folders: folders, displayName: displayName)
 			return setting
-		}.sorted { $0.displayName < $1.displayName }
+		}.sorted { $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending }
+		languageIndexByID = Dictionary(uniqueKeysWithValues: languages.enumerated().map { ($0.element.id, $0.offset) })
 
 		let archs = [
 			ArchitectureInfo(name: "arm", displayName: "ARM", cpuType: CPU_TYPE_ARM, cpuSubtype: CPU_SUBTYPE_ARM_ALL),
@@ -310,32 +309,8 @@ struct MainView: View {
 				host_info(myMachHostSelf, HOST_BASIC_INFO, pointer, &infoCount)
 		}
 		mach_port_deallocate(mach_task_self(), myMachHostSelf)
-		var hostInfo = hostInfoPointer.move()
+		let hostInfo = hostInfoPointer.move()
 		hostInfoPointer.deallocate()
-
-		if hostInfo.cpu_type == CPU_TYPE_X86 {
-			// fix host_info
-			var x8664: Int = 0
-			var x8664Size = Int(MemoryLayout<Int>.size)
-			let sysctlResult = sysctlbyname("hw.optional.x86_64", &x8664, &x8664Size, nil, 0)
-			if sysctlResult == 0 {
-				if x8664 != 0 {
-					hostInfo = host_basic_info_data_t(
-						max_cpus: hostInfo.max_cpus,
-						avail_cpus: hostInfo.avail_cpus,
-						memory_size: hostInfo.memory_size,
-						cpu_type: CPU_TYPE_X86_64,
-						cpu_subtype: (hostInfo.cpu_subtype == CPU_SUBTYPE_X86_64_H) ? CPU_SUBTYPE_X86_64_H : CPU_SUBTYPE_X86_64_ALL,
-						cpu_threadtype: hostInfo.cpu_threadtype,
-						physical_cpu: hostInfo.physical_cpu,
-						physical_cpu_max: hostInfo.physical_cpu_max,
-						logical_cpu: hostInfo.logical_cpu,
-						logical_cpu_max: hostInfo.logical_cpu_max,
-						max_mem: hostInfo.max_mem
-					)
-				}
-			}
-		}
 
 		var curArch = NSLocalizedString("unknown", comment: "")
 		architectures = archs.map { arch in
@@ -346,6 +321,7 @@ struct MainView: View {
 			}
 			return architecture
 		}
+		architectureIndexByID = Dictionary(uniqueKeysWithValues: architectures.enumerated().map { ($0.element.id, $0.offset) })
 		currentArchitecture = curArch
 
 		// load blocklist from asset catalog
@@ -377,7 +353,7 @@ struct MainView: View {
 						// Looked up in the unfiltered list: the filter hides rows, it does not
 						// renumber them, and a toggle has to keep writing through to the setting
 						// it belongs to.
-						if let index = languages.firstIndex(where: { $0.id == setting.id }) {
+						if let index = languageIndexByID[setting.id] {
 							Toggle(setting.displayName, isOn: $languages[index].enabled)
 								.toggleStyle(.checkbox)
 								// English is never removable: the system needs it, and its
@@ -422,7 +398,7 @@ struct MainView: View {
 				Text("Select the items you wish to remove:")
 				Table(filteredArchitectures) {
 					TableColumn("Remove architecture") { setting in
-						if let index = architectures.firstIndex(where: { $0.id == setting.id }) {
+						if let index = architectureIndexByID[setting.id] {
 							Toggle(setting.displayName, isOn: $architectures[index].enabled)
 								.toggleStyle(.checkbox)
 						}
@@ -508,7 +484,8 @@ struct MainView: View {
 			// means losing that protection rather than a list going stale: a truncated body, an
 			// empty list, or a redirect to somewhere other than the published URL all leave the
 			// bundled blocklist in place.
-			if let (data, response) = try? await URLSession.shared.data(from: Self.blocklistURL),
+			let blocklistRequest = URLRequest(url: Self.blocklistURL, timeoutInterval: 15)
+			if let (data, response) = try? await URLSession.shared.data(for: blocklistRequest),
 			   let http = response as? HTTPURLResponse,
 			   http.statusCode == 200,
 			   http.url?.scheme == "https",

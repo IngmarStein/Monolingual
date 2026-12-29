@@ -54,6 +54,10 @@ private struct ProgressPeerHandler: XPCPeerHandler {
 	/// The listener the helper reports progress and the result on.
 	private var progressListener: XPCListener?
 	private var progressResetTimer: Timer?
+	/// True while installing/connecting before `isRunning` flips on, preventing overlapping runs.
+	private var isStarting = false
+	/// Maps each `.lproj` folder name to its localized display name for fast progress formatting.
+	private var languageNameByFolder: [String: String] = [:]
 	private let logger = Logger()
 	private let installer = HelperInstaller()
 	/// Asking for permission to notify is a prompt, so it is left for the first notification.
@@ -75,13 +79,40 @@ private struct ProgressPeerHandler: XPCPeerHandler {
 	/// Starts a removal. `removal` says what it covers, which is what its progress messages are
 	/// worded for.
 	func checkAndRunHelper(arguments: HelperRequest, removal: Removal) {
+		guard !isStarting, !isRunning else {
+			return
+		}
+
+		isStarting = true
 		self.removal = removal
+		switch removal {
+		case let .languages(languages):
+			var lookup: [String: String] = [:]
+			lookup.reserveCapacity(languages.count * 2)
+			for language in languages {
+				for folder in language.folders where lookup[folder] == nil {
+					lookup[folder] = language.displayName
+				}
+			}
+			languageNameByFolder = lookup
+		case .architectures:
+			languageNameByFolder = [:]
+		}
 
 		// Anything the previous removal reported is acknowledged by now, and a leftover
 		// outcome would present its alert again over this run.
 		outcome = nil
 
 		Task {
+			defer {
+				isStarting = false
+				// If startup failed before `performRemoval` took ownership of the run, close the
+				// log opened by the caller rather than leaking the file descriptor.
+				if !isRunning {
+					log.close()
+				}
+			}
+
 			do {
 				try await installer.installIfNeeded()
 			} catch let failure as HelperInstallationFailure {
@@ -126,6 +157,22 @@ private struct ProgressPeerHandler: XPCPeerHandler {
 			logger.error("The helper did not answer: \(error.localizedDescription, privacy: .public)")
 			return nil
 		}
+	}
+
+	/// Sends a message and cancels the connection if the helper does not answer within `timeout`.
+	private func requestWithTimeout(_ message: HelperMessage, timeout: Duration = .seconds(10)) async -> HelperReply? {
+		let timeoutTask = Task { @MainActor [weak self] in
+			try? await Task.sleep(for: timeout)
+			guard let self, !Task.isCancelled, !self.isRunning else { return }
+			self.logger.error("Helper did not answer within \(timeout, privacy: .public)")
+			self.installationFailure = .helperUnreachable
+			// Cancelling lets the request that is still waiting give up, rather than hanging
+			// on a helper that never answers.
+			self.closeConnection()
+		}
+		defer { timeoutTask.cancel() }
+
+		return await request(message)
 	}
 
 	/// Sends a message the helper does not answer.
@@ -231,7 +278,7 @@ private struct ProgressPeerHandler: XPCPeerHandler {
 			// what brings the helper in this bundle back, so it is tried once here rather than
 			// reported.
 			if let failure = await registerOwnHelper(replacing: nil) {
-				installationFailure = failure
+				installationFailure = installationFailure ?? failure
 				return
 			}
 		}
@@ -239,23 +286,11 @@ private struct ProgressPeerHandler: XPCPeerHandler {
 		// Either attempt above leaves its own session in place, so the removal runs on the
 		// connection that was just established.
 		guard session != nil else {
-			installationFailure = .helperUnreachable
+			installationFailure = installationFailure ?? .helperUnreachable
 			return
 		}
 
-		// A helper that never answers would otherwise leave the app doing nothing at all.
-		let timeout = Task { @MainActor in
-			try? await Task.sleep(for: .seconds(10))
-			guard !Task.isCancelled, !self.isRunning else { return }
-			self.logger.error("Helper did not answer within 10 seconds")
-			self.installationFailure = .helperUnreachable
-			// Cancelling lets the request that is still waiting give up, rather than hanging
-			// on a helper that never answers.
-			self.closeConnection()
-		}
-		defer { timeout.cancel() }
-
-		let reply = await request(.version)
+		let reply = await requestWithTimeout(.version)
 
 		// The helper lives inside the app bundle and therefore reports the version of the
 		// app. Anything else means another copy of Monolingual registered its helper under
@@ -264,7 +299,7 @@ private struct ProgressPeerHandler: XPCPeerHandler {
 		// rather than reported: only a helper that keeps answering with another version is
 		// worth an alert.
 		guard case let .version(helperVersion)? = reply else {
-			installationFailure = .helperUnreachable
+			installationFailure = installationFailure ?? .helperUnreachable
 			return
 		}
 		if helperVersion != HelperInstaller.appVersion, let failure = await registerOwnHelper(replacing: helperVersion) {
@@ -305,7 +340,7 @@ private struct ProgressPeerHandler: XPCPeerHandler {
 			return .registrationFailed(error)
 		}
 
-		guard connectToHelper(), case let .version(registered)? = await request(.version) else {
+		guard connectToHelper(), case let .version(registered)? = await requestWithTimeout(.version) else {
 			return .helperUnreachable
 		}
 		guard registered == HelperInstaller.appVersion else {
@@ -462,12 +497,11 @@ private struct ProgressPeerHandler: XPCPeerHandler {
 		switch removal {
 		case .architectures:
 			message = NSLocalizedString("Removing architecture from universal binary", comment: "")
-		case let .languages(languages):
+		case .languages:
 			// A file belongs to a language when one of its path components is a folder that
 			// language owns.
-			let displayName = languages.first { language in
-				file.pathComponents.contains { language.folders.contains($0) }
-			}?.displayName
+			let lookup = languageNameByFolder
+			let displayName = file.pathComponents.lazy.compactMap { lookup[$0] }.first
 
 			switch (displayName, appName) {
 			case let (displayName?, app?):
@@ -483,8 +517,9 @@ private struct ProgressPeerHandler: XPCPeerHandler {
 		self.file = file.path
 
 		self.progressResetTimer?.invalidate()
-		self.progressResetTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: false) { _ in
-			Task { @MainActor in
+		self.progressResetTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: false) { [weak self] _ in
+			Task { @MainActor [weak self] in
+				guard let self, self.isRunning else { return }
 				self.text = NSLocalizedString("Removing...", comment: "")
 				self.file = ""
 			}

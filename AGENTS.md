@@ -34,7 +34,7 @@ The application is composed of two main components:
   staple, disk image, appcast; see *Releases* below)
 - **Tests:** `swift test`, or `xcodebuild -scheme Helper -destination 'platform=macOS' test`
   (the `Helper` scheme's test action runs the `Helper Tests` target).
-- **Linting/Formatting:** The project includes `.swiftlint.yml` and `.swiftformat` configurations. Ensure these tools are run to maintain code style. CI runs `shellcheck` over `make-diskimage.sh`, `scripts/` and `util/`, and SwiftLint (not `--strict`: `HelperContext.swift` carries a TODO that is a real caveat) over the Swift sources.
+- **Linting/Formatting:** The project includes `.swiftlint.yml` and `.swiftformat` configurations. Ensure these tools are run to maintain code style. CI runs `shellcheck` over `make-diskimage.sh`, `scripts/` and `util/`, and `swiftlint lint --strict` over the Swift sources.
 - Building the `Helper` target directly (`xcodebuild -target Helper`) fails dependency scanning
   for SPM's ArgumentParser; build the schemes instead (`-scheme Helper`, `-scheme Monolingual`).
 

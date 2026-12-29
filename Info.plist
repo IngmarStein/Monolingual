@@ -9,16 +9,17 @@
 	<key>CFBundleDocumentTypes</key>
 	<array>
 		<dict>
-			<key>CFBundleTypeExtensions</key>
-			<array>
-				<string>*</string>
-			</array>
 			<key>CFBundleTypeIconFile</key>
 			<string></string>
 			<key>CFBundleTypeName</key>
-			<string>Executable</string>
+			<string>Application</string>
 			<key>CFBundleTypeRole</key>
-			<string>Editor</string>
+			<string>Viewer</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>com.apple.application-bundle</string>
+				<string>public.folder</string>
+			</array>
 		</dict>
 	</array>
 	<key>CFBundleExecutable</key>
@@ -41,8 +42,6 @@
 	<array/>
 	<key>CFBundleVersion</key>
 	<string>2.0.4</string>
-	<key>NSCalendarsUsageDescription</key>
-	<string>Allow this to clean up your unneeded files.</string>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.utilities</string>
 	<key>LSMinimumSystemVersion</key>
@@ -64,12 +63,6 @@ Released under the GNU General Public License.</string>
 	<string>P85YRJ9R7WqfQtLwAMrfI9U3ogztcq5wc64RD14mPC0=</string>
 	<key>SUEnableInstallerLauncherService</key>
 	<true/>
-	<key>NSContactsUsageDescription</key>
-	<string>Allow this to clean up your unneeded files.</string>
-	<key>NSPhotoLibraryUsageDescription</key>
-	<string>Allow this to clean up your unneeded files.</string>
-	<key>NSRemindersUsageDescription</key>
-	<string>Allow this to clean up your unneeded files.</string>
 	<key>UTExportedTypeDeclarations</key>
 	<array/>
 </dict>
