@@ -21,10 +21,27 @@
 	</head>
 	<body>
 		<h2>Monolingual %VERSION%</h2>
-		<p>A security release, first below. After it come the notes for 2.0.3, which fixed the Trash
-		path; for 2.0.2, which brought a new icon, Simplified Chinese and a search field; for 2.0.1,
-		which fixed the release that could not remove anything; and for 2.0, the first release since
-		1.8.2, which requires macOS 27 on an Apple silicon Mac.</p>
+		<p>Window sizing improvements, performance work and hardening, first below. After it come
+		the notes for 2.0.4 and 2.0.3, which fixed symlink security issues; for 2.0.2, which brought
+		a new icon, Simplified Chinese and a search field; for 2.0.1, which fixed the release that
+		could not remove anything; and for 2.0, the first release since 1.8.2, which requires
+		macOS 27 on an Apple silicon Mac.</p>
+
+		<h3>New and fixed in 2.0.5</h3>
+		<ul>
+			<li><strong>A more compact, resizable main window.</strong> Monolingual now opens at
+			460×480 instead of 900×450 and can be narrowed down to 360 points wide, with grouped
+			tabs in the window body and the search field in the title bar.</li>
+			<li><strong>Faster, safer removals and architecture thinning.</strong> Universal
+			binaries with no matching architectures are now left untouched on disk instead of being
+			rewritten, executables are no longer memory-mapped across stripping, directory scanning
+			skips non-bundle folders for bundle and code-signature checks, and deletion progress
+			only counts files actually removed.</li>
+			<li><strong>Settings and sorting fixes.</strong> The language list now sorts using
+			locale-aware order, removing architectures checks that at least one root directory is
+			enabled, and the Settings directory table now sorts by path and prevents duplicate
+			entries.</li>
+		</ul>
 
 		<h3>Fixed in 2.0.4</h3>
 		<ul>
