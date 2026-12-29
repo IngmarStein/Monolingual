@@ -25,6 +25,12 @@ struct MainView: View {
 		let cpuSubtype: cpu_subtype_t
 	}
 
+	private enum SelectedTab {
+		case languages
+		case architectures
+	}
+
+	@State private var selectedTab: SelectedTab = .languages
 	@State private var languages: [LanguageSetting] = []
 	@State private var architectures: [ArchitectureSetting] = []
 	@State private var languageFilter = ""
@@ -349,8 +355,21 @@ struct MainView: View {
 		}
 	}
 
+	private var activeFilter: Binding<String> {
+		Binding(
+			get: { selectedTab == .languages ? languageFilter : architectureFilter },
+			set: { newValue in
+				if selectedTab == .languages {
+					languageFilter = newValue
+				} else {
+					architectureFilter = newValue
+				}
+			}
+		)
+	}
+
 	var body: some View {
-		TabView {
+		TabView(selection: $selectedTab) {
 			VStack(alignment: .leading) {
 				Text("Select the items you wish to remove:")
 				Table(filteredLanguages) {
@@ -395,14 +414,10 @@ struct MainView: View {
 				}.padding()
 			}
 			.padding()
-			// A search field per tab, so that each one filters the list its tab shows. The
-			// placement puts it in the title bar beside the tab picker; the default gives it a
-			// row of its own under the tabs, which costs the list a row's height.
-			.searchable(text: $languageFilter, placement: .toolbar)
-			.searchFocused($isFilterFocused)
 			.tabItem {
 				Text("Languages")
 			}
+			.tag(SelectedTab.languages)
 			VStack(alignment: .leading) {
 				Text("Select the items you wish to remove:")
 				Table(filteredArchitectures) {
@@ -428,19 +443,21 @@ struct MainView: View {
 				}.padding()
 			}
 			.padding()
-			.searchable(text: $architectureFilter, placement: .toolbar)
-			.searchFocused($isFilterFocused)
 			.tabItem {
 				Text("Architectures")
 			}
+			.tag(SelectedTab.architectures)
 		}
+		// Grouped tabs sit in the window body rather than the title bar, leaving the toolbar
+		// for the search field alone. Keeping a single searchable modifier on the TabView and
+		// omitting the redundant window title lets the window narrow to 360 points without
+		// dropping the search field or triggering a toolbar overflow chevron.
+		.tabViewStyle(.grouped)
+		.searchable(text: activeFilter, placement: .toolbar)
+		.searchFocused($isFilterFocused)
+		.toolbar(removing: .title)
 		.padding()
-		// The search field lives in the toolbar, which quietly drops it once the window is too
-		// narrow to hold it beside the tab picker: it does not go to the overflow menu, and ⌘F
-		// does nothing while it is gone, so a window narrower than this would have no filter at
-		// all. English needs the most room of the 17 localizations — 620 points is where its
-		// field appears — and the rest sit at 560 to 600.
-		.frame(minWidth: 640)
+		.frame(minWidth: 360)
 		// Attached here rather than to the button that starts a removal, so that the sheet
 		// reports a removal from either tab. The architecture tab has no confirmation alert
 		// of its own, but it does produce an outcome like any other run.

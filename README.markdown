@@ -5,7 +5,7 @@ Monolingual
 
 ## Screenshot
 
-<img src="Resources/README.rtfd/Monolingual-2.0.2-en.png" width="752" alt="The Monolingual main window">
+<img src="Resources/README.rtfd/Monolingual-2.0.5-en.png" width="572" alt="The Monolingual main window">
 
 ## Architecture
 

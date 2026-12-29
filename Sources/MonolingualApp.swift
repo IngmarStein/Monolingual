@@ -22,6 +22,8 @@ struct MonolingualApp: App {
 		WindowGroup {
 			MainView()
 		}
+		// Start compact instead of SwiftUI's 900x450 default for a flexible single-column table.
+		.defaultSize(width: 460, height: 480)
 		.commands {
 			CommandGroup(after: .appInfo) {
 				Button("Check for Updates…") {

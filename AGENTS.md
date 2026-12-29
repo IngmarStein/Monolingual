@@ -97,8 +97,8 @@ that language: `open -a Monolingual.app --args -AppleLanguages "(de)"`.
 The help draws an image at half its pixel size — `\width` and `\height` are twips and equal the
 pixel size times ten, and the README's `width` attribute is half the pixel width — so both have to
 be recomputed from whatever the new captures measure, the window size deciding the pixels. It
-cannot go below 640 points wide without the search field dropping out of the toolbar, which is
-what fixes the smallest window worth photographing. `screencapture -l<window number>` takes the
+cannot go below 360 points wide without the toolbar showing an overflow chevron, and opens at
+460×480 by default. `screencapture -l<window number>` takes the
 picture, with `-o` left off because the shadow is part of it; the number comes from
 `CGWindowListCopyWindowInfo`, or `screencapture -w` picks a window by clicking on it.
 
